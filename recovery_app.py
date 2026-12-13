@@ -1,10 +1,14 @@
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
+import zipfile
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
+from xml.etree import ElementTree
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -17,6 +21,7 @@ except ImportError:
 SECTOR_SIZE = 512
 SCAN_CHUNK = 4 * 1024 * 1024
 MAX_CARVE = 256 * 1024 * 1024
+ZIP_DEDUP_SPAN = 64 * 1024 * 1024
 
 
 @dataclass
@@ -48,6 +53,7 @@ class Candidate:
     size: int
     complete: bool
     readable: bool
+    title: str = ""
 
     @property
     def key(self):
@@ -59,6 +65,7 @@ SIGNATURES = [
     FileSignature("PNG", ".png", b"\x89PNG\r\n\x1a\n", b"IEND\xaeB`\x82", 128 * 1024 * 1024),
     FileSignature("PDF", ".pdf", b"%PDF-", b"%%EOF", 256 * 1024 * 1024),
     FileSignature("ZIP/Office", ".zip", b"PK\x03\x04", b"PK\x05\x06", 256 * 1024 * 1024),
+    FileSignature("Excel XLS (OLE)", ".xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", None, 64 * 1024 * 1024),
     FileSignature("MP4/MOV", ".mp4", b"ftyp", None, 512 * 1024 * 1024),
 ]
 
@@ -154,9 +161,15 @@ def read_candidate(handle, candidate_offset, signature, total, cancel, emit):
         position += len(block)
         remaining -= len(block)
         if signature.end:
-            end_at = result.find(signature.end)
+            # Para ZIP/Office, o marcador final mais próximo do fim evita
+            # encerrar no primeiro EOCD interno encontrado.
+            end_at = result.rfind(signature.end) if signature.ext == ".zip" else result.find(signature.end)
             if end_at >= 0:
-                result = result[:end_at + len(signature.end)]
+                if signature.ext == ".zip" and len(result) >= end_at + 22:
+                    comment_length = int.from_bytes(result[end_at + 20:end_at + 22], "little")
+                    result = result[:end_at + 22 + comment_length]
+                else:
+                    result = result[:end_at + len(signature.end)]
                 return bytes(result), True, readable
         if signature.ext == ".mp4" and len(result) >= 8:
             box_size = int.from_bytes(result[0:4], "big")
@@ -166,16 +179,62 @@ def read_candidate(handle, candidate_offset, signature, total, cancel, emit):
     return bytes(result), False, readable
 
 
-def scan_device(device, cancel, emit):
+def extract_title(data, extension):
+    """Obtém metadado quando disponível; o nome original geralmente não sobrevive ao carving."""
+    try:
+        if extension == ".pdf":
+            match = re.search(rb"/Title\s*\(([^)]{1,300})\)", data)
+            if match:
+                return match.group(1).decode("utf-8", errors="replace").strip()
+        if extension == ".zip":
+            with zipfile.ZipFile(BytesIO(data)) as archive:
+                if "docProps/core.xml" in archive.namelist():
+                    root = ElementTree.fromstring(archive.read("docProps/core.xml"))
+                    for element in root.iter():
+                        if element.tag.lower().endswith("title") and (element.text or "").strip():
+                            return element.text.strip()
+        if extension in (".jpg", ".png"):
+            for marker in (b"ImageDescription", b"Title", b"Description"):
+                position = data.find(marker)
+                if position >= 0:
+                    tail = data[position + len(marker):position + len(marker) + 256]
+                    text = re.sub(rb"[^\x20-\x7e]+", b" ", tail).decode("latin-1", errors="ignore").strip()
+                    if text:
+                        return text[:120]
+    except Exception:
+        pass
+    return ""
+
+
+def classify_office(data):
+    """Diferencia ZIP genérico de DOCX/XLSX/PPTX pelo conteúdo interno."""
+    if b"word/" in data or b"wordprocessingml.document" in data:
+        return ".docx"
+    if b"xl/" in data or b"spreadsheetml.sheet" in data:
+        return ".xlsx"
+    if b"ppt/" in data or b"presentationml.presentation" in data:
+        return ".pptx"
+    return ".zip"
+
+
+def scan_device(device, cancel, emit, extensions=None):
     """Varre a origem e somente retorna metadados; nenhuma saída é criada."""
     candidates = []
     seen = set()
+    normalized_extensions = {
+        ".zip" if item in {".docx", ".xlsx", ".pptx"} else item
+        for item in (extensions or set())
+    }
+    signatures = [item for item in SIGNATURES if not extensions or item.ext in normalized_extensions]
+    if not signatures:
+        raise ValueError("Nenhuma extensão válida foi selecionada")
     with open(device.path, "rb", buffering=0) as handle:
         total = device.size
         if total <= 0:
             raise OSError("Tamanho do dispositivo físico inválido")
         offset = 0
         carry = b""
+        last_zip_offset = None
         while offset < total and not cancel.is_set():
             try:
                 chunk = aligned_read(handle, offset, min(SCAN_CHUNK, total - offset))
@@ -191,7 +250,17 @@ def scan_device(device, cancel, emit):
                 continue
             searchable = carry + chunk
             searchable_base = offset - len(carry)
-            for signature in SIGNATURES:
+            zip_positions = []
+            zip_signature = next((item for item in signatures if item.ext == ".zip"), None)
+            if zip_signature:
+                scan_position = 0
+                while True:
+                    scan_position = searchable.find(zip_signature.start, scan_position)
+                    if scan_position < 0:
+                        break
+                    zip_positions.append(searchable_base + scan_position)
+                    scan_position += 1
+            for signature in signatures:
                 position = 0
                 while True:
                     position = searchable.find(signature.start, position)
@@ -201,32 +270,49 @@ def scan_device(device, cancel, emit):
                     if absolute < 0:
                         position += 1
                         continue
+                    if signature.ext != ".zip" and any(
+                        zip_start <= absolute < zip_start + ZIP_DEDUP_SPAN for zip_start in zip_positions
+                    ):
+                        position += 1
+                        continue
                     # O marcador ftyp começa quatro bytes depois do início do box.
                     candidate_offset = absolute - 4 if signature.ext == ".mp4" and absolute >= 4 else absolute
                     key = (signature.ext, candidate_offset)
+                    if signature.ext == ".zip" and last_zip_offset is not None and candidate_offset - last_zip_offset < ZIP_DEDUP_SPAN:
+                        position += 1
+                        continue
                     if key not in seen:
                         seen.add(key)
-                        try:
-                            data, complete, readable = read_candidate(
-                                handle, candidate_offset, signature, total, cancel, emit
-                            )
-                            if len(data) >= len(signature.start):
-                                candidate = Candidate(
-                                    len(candidates) + 1,
-                                    signature.name,
-                                    signature.ext,
-                                    candidate_offset,
-                                    len(data),
-                                    complete,
-                                    readable,
-                                )
-                                candidates.append(candidate)
-                                emit("candidate", candidate)
-                        except OSError as exc:
-                            emit("read_error", candidate_offset, str(exc))
+                        if signature.ext == ".zip":
+                            last_zip_offset = candidate_offset
+                        candidate_ext = signature.ext
+                        if signature.ext == ".zip":
+                            try:
+                                preview = aligned_read(handle, candidate_offset, min(128 * 1024, total - candidate_offset))
+                                candidate_ext = classify_office(preview)
+                            except OSError as exc:
+                                emit("read_error", candidate_offset, str(exc))
+                            if extensions and candidate_ext not in extensions and not (
+                                candidate_ext == ".zip" and ".zip" in extensions
+                            ):
+                                position += 1
+                                continue
+                        # A varredura rápida só registra a assinatura. A leitura
+                        # completa fica para a recuperação, evitando I/O repetido.
+                        candidate = Candidate(
+                            len(candidates) + 1,
+                            signature.name,
+                            candidate_ext,
+                            candidate_offset,
+                            0,
+                            False,
+                            True,
+                        )
+                        candidates.append(candidate)
+                        emit("candidate", candidate)
                     position += 1
             offset += len(chunk)
-            carry = searchable[-max(len(item.start) for item in SIGNATURES):]
+            carry = searchable[-max(len(item.start) for item in signatures):]
             emit("progress", min(offset / total, 1.0), offset, total)
     emit("scan_done", candidates)
 
@@ -241,7 +327,8 @@ def unique_path(folder, offset, ext):
 
 
 def recover_candidate(device, candidate, output_dir, cancel, emit):
-    signature = next(item for item in SIGNATURES if item.ext == candidate.ext)
+    signature_ext = ".zip" if candidate.ext in {".docx", ".xlsx", ".pptx"} else candidate.ext
+    signature = next(item for item in SIGNATURES if item.ext == signature_ext)
     output_dir.mkdir(parents=True, exist_ok=True)
     with open(device.path, "rb", buffering=0) as handle:
         data, complete, readable = read_candidate(
@@ -249,7 +336,22 @@ def recover_candidate(device, candidate, output_dir, cancel, emit):
         )
     if cancel.is_set() or not data:
         return None, complete, readable
-    destination = unique_path(output_dir, candidate.offset, candidate.ext)
+    output_ext = candidate.ext
+    if signature_ext == ".zip":
+        try:
+            with zipfile.ZipFile(BytesIO(data)) as archive:
+                if archive.testzip() is not None:
+                    return None, False, readable
+            output_ext = classify_office(data)
+        except zipfile.BadZipFile:
+            # Cabeçalhos PK internos não são arquivos recuperáveis isolados.
+            return None, False, readable
+    candidate.size = len(data)
+    candidate.complete = complete
+    candidate.readable = readable
+    candidate.title = extract_title(data, ".zip" if output_ext != ".zip" else output_ext)
+    candidate.ext = output_ext
+    destination = unique_path(output_dir, candidate.offset, output_ext)
     with open(destination, "wb") as output:
         output.write(data)
     return destination, complete, readable
@@ -292,6 +394,24 @@ class App(tk.Tk):
         ttk.Entry(destination_row, textvariable=self.dest_var).pack(side="left", fill="x", expand=True)
         ttk.Button(destination_row, text="Escolher…", command=self.choose_dest).pack(side="left", padx=(8, 0))
 
+        filter_row = ttk.Frame(root); filter_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(filter_row, text="Extensão:").pack(side="left")
+        self.filter_var = tk.StringVar(value="Todos")
+        self.filter_combo = ttk.Combobox(
+            filter_row,
+            textvariable=self.filter_var,
+            state="readonly",
+            values=("Todos", ".jpg", ".png", ".pdf", ".zip", ".docx", ".xlsx", ".pptx", ".xls", ".mp4"),
+            width=12,
+        )
+        self.filter_combo.pack(side="left", padx=(6, 18))
+        self.live_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            filter_row,
+            text="Recuperar automaticamente durante a varredura",
+            variable=self.live_var,
+        ).pack(side="left")
+
         actions = ttk.Frame(root); actions.pack(fill="x", pady=7)
         self.scan_btn = ttk.Button(actions, text="1. Varrer e listar arquivos", command=self.start_scan)
         self.scan_btn.pack(side="left")
@@ -303,15 +423,17 @@ class App(tk.Tk):
 
         listing = ttk.LabelFrame(root, text="2. Candidatos encontrados — selecione as linhas desejadas", padding=8)
         listing.pack(fill="both", expand=True, pady=5)
-        columns = ("number", "type", "offset", "size", "status")
+        columns = ("number", "type", "title", "offset", "size", "status")
         self.tree = ttk.Treeview(listing, columns=columns, show="headings", selectmode="extended")
         self.tree.heading("number", text="#")
         self.tree.heading("type", text="Tipo")
+        self.tree.heading("title", text="Título/metadado")
         self.tree.heading("offset", text="Offset")
         self.tree.heading("size", text="Tamanho")
         self.tree.heading("status", text="Leitura")
         self.tree.column("number", width=45, anchor="e")
         self.tree.column("type", width=150, anchor="w")
+        self.tree.column("title", width=190, anchor="w")
         self.tree.column("offset", width=160, anchor="e")
         self.tree.column("size", width=120, anchor="e")
         self.tree.column("status", width=180, anchor="w")
@@ -356,6 +478,8 @@ class App(tk.Tk):
         device = self.selected_device()
         if not device:
             return messagebox.showwarning("Unidade", "Selecione uma unidade física.")
+        if self.live_var.get() and not self.dest_var.get().strip():
+            return messagebox.showwarning("Destino", "Escolha a pasta de destino para a recuperação automática.")
         self.tree.delete(*self.tree.get_children())
         self.candidates = []
         self.cancel.clear()
@@ -364,12 +488,25 @@ class App(tk.Tk):
         self.stop_btn.configure(state="normal")
         self.progress["value"] = 0
         self.append_log("Iniciando varredura sem gravar arquivos.")
-        self.worker = threading.Thread(target=self.scan_worker, args=(device,), daemon=True)
+        extensions = None if self.filter_var.get() == "Todos" else {self.filter_var.get()}
+        destination = Path(self.dest_var.get()).expanduser() if self.live_var.get() else None
+        self.worker = threading.Thread(target=self.scan_worker, args=(device, extensions, destination), daemon=True)
         self.worker.start()
 
-    def scan_worker(self, device):
+    def scan_worker(self, device, extensions, destination):
         try:
-            scan_device(device, self.cancel, lambda *event: self.events.put(event))
+            def on_event(*event):
+                self.events.put(event)
+                if event[0] == "candidate" and destination is not None and not self.cancel.is_set():
+                    candidate = event[1]
+                    try:
+                        path, complete, readable = recover_candidate(
+                            device, candidate, destination, self.cancel, lambda *subevent: self.events.put(subevent)
+                        )
+                        self.events.put(("recovered", candidate, path, complete, readable))
+                    except (OSError, ValueError) as exc:
+                        self.events.put(("recover_error", candidate, str(exc)))
+            scan_device(device, self.cancel, on_event, extensions)
         except PermissionError:
             self.events.put(("fatal", "Acesso negado. Execute o aplicativo como administrador."))
         except OSError as exc:
@@ -424,10 +561,10 @@ class App(tk.Tk):
                 elif kind == "candidate":
                     candidate = event[1]
                     self.candidates.append(candidate)
-                    status = "completo" if candidate.complete else "incompleto"
+                    status = "aguardando leitura" if candidate.size == 0 else ("completo" if candidate.complete else "incompleto")
                     if not candidate.readable: status += ", leitura parcial"
-                    self.tree.insert("", "end", values=(candidate.number, candidate.kind, f"{candidate.offset:,}", human_size(candidate.size), status))
-                    self.append_log(f"Candidato: {candidate.kind} em {candidate.offset:,} ({human_size(candidate.size)}, {status}).")
+                    self.tree.insert("", "end", values=(candidate.number, candidate.kind, candidate.title or "—", f"{candidate.offset:,}", human_size(candidate.size) if candidate.size else "a calcular", status))
+                    self.append_log(f"Candidato: {candidate.kind} em {candidate.offset:,} ({status}).")
                 elif kind == "read_error":
                     self.append_log(f"Aviso: setor em {event[1]:,} não pôde ser lido; a varredura continuou. Detalhe: {event[2]}")
                 elif kind == "scan_done":
@@ -435,8 +572,17 @@ class App(tk.Tk):
                     self.recover_btn.configure(state="normal" if event[1] else "disabled")
                 elif kind == "recovered":
                     candidate, path, complete, readable = event[1:]
+                    item = self.tree.get_children()[candidate.number - 1] if candidate.number <= len(self.tree.get_children()) else None
+                    if item:
+                        values = list(self.tree.item(item, "values"))
+                        values[2] = candidate.title or "—"
+                        values[4] = human_size(candidate.size) if candidate.size else "—"
+                        values[5] = "completo" if complete else "incompleto"
+                        if not readable: values[5] += ", leitura parcial"
+                        self.tree.item(item, values=values)
                     if path:
-                        self.append_log(f"Recuperado: {path} ({'completo' if complete else 'incompleto'}).")
+                        label = f" — título: {candidate.title}" if candidate.title else ""
+                        self.append_log(f"Recuperado: {path} ({'completo' if complete else 'incompleto'}){label}.")
                     else:
                         self.append_log(f"Não foi possível recuperar o candidato em {candidate.offset:,}.")
                 elif kind == "recover_error":

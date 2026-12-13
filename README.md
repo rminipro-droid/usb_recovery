@@ -1,9 +1,5 @@
 # Recuperador USB para Windows
 
-<img width="1058" height="917" alt="image" src="https://github.com/user-attachments/assets/2af6bda1-c493-409a-a2e6-4094e7a3048f" />
-
-
-
 MVP de recuperação por **file carving**, com interface gráfica em português, leitura somente-leitura de discos físicos, listagem de candidatos antes da gravação, seleção individual, pasta de destino, cancelamento e barra de progresso.
 
 ## Fluxo de uso
@@ -13,6 +9,15 @@ MVP de recuperação por **file carving**, com interface gráfica em português,
 3. Clique em **Recuperar selecionados**. A origem será lida novamente somente para os itens escolhidos.
 
 A leitura de offsets é alinhada em setores de 512 bytes, porque `PhysicalDrive` pode rejeitar seeks e leituras não alinhadas com `[Errno 22] Invalid argument`. Falhas de setores são registradas como aviso e a varredura tenta continuar; um candidato com leitura parcial é marcado como incompleto.
+
+## Recursos adicionais
+
+- A varredura rápida procura somente as assinaturas, sem ler novamente o conteúdo completo de cada candidato. Isso reduz bastante o tempo em pendrives com muitas imagens.
+- O filtro permite selecionar `Todos`, `.jpg`, `.png`, `.pdf`, `.zip`, `.docx`, `.xlsx`, `.pptx`, `.xls` ou `.mp4`.
+- A opção **Recuperar automaticamente durante a varredura** grava cada candidato assim que ele é encontrado, sem esperar a leitura total e sem seleção manual. O destino precisa ser informado antes do início.
+- Arquivos Office modernos são diferenciados pelo conteúdo e salvos como `.docx`, `.xlsx` ou `.pptx`; o ZIP é validado antes de ser salvo.
+- Cabeçalhos `PK` internos de arquivos ZIP/Office são deduplicados em uma janela de 64 MB e o registro EOCD completo é usado para delimitar o arquivo. Isso evita gerar milhares de cópias sobrepostas do mesmo ZIP.
+- A coluna **Título/metadado** é preenchida quando existe título embutido no PDF, propriedades de documentos Office em ZIP e alguns metadados textuais de imagens. Isso não significa recuperação do nome original: em file carving, o nome e a pasta apagados normalmente não podem ser reconstruídos.
 
 ## Limites técnicos
 
