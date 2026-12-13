@@ -1,0 +1,2 @@
+# Nenhuma dependência em tempo de execução: a interface usa tkinter e a leitura usa a biblioteca padrão.
+# Empacotamento no Windows: pyinstaller>=6.0
