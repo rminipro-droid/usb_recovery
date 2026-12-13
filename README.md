@@ -1,5 +1,9 @@
 # Recuperador USB para Windows
 
+<img width="1058" height="917" alt="image" src="https://github.com/user-attachments/assets/2af6bda1-c493-409a-a2e6-4094e7a3048f" />
+
+
+
 MVP de recuperação por **file carving**, com interface gráfica em português, leitura somente-leitura de discos físicos, listagem de candidatos antes da gravação, seleção individual, pasta de destino, cancelamento e barra de progresso.
 
 ## Fluxo de uso
